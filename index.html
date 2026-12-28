@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Draw a Christmas</title>
+<style>
+  body { margin:0; box-sizing:border-box; background:#0b1026; color:#fff; font-family:Georgia,serif; display:flex; gap:24px; justify-content:center; align-items:center; height:100vh; overflow:hidden; }
+  .side { text-align:center; width:304px; }
+  #pad { background:radial-gradient(circle at 50% 40%,#1a2340,#0f1530); box-shadow:0 0 24px rgba(255,215,106,.18); border:2px solid #ffd76a; border-radius:12px; touch-action:none; cursor:crosshair; }
+  #scene { touch-action:none; border-radius:16px; height:min(640px, 96vh, calc((100vw - 370px) * 1.142)); aspect-ratio:560/640; }
+  #cam { width:160px; border-radius:8px; transform:scaleX(-1); display:none; }
+  button { font:16px Georgia,serif; padding:8px 18px; margin:4px; border-radius:8px; border:0; cursor:pointer; }
+  #make { background:#ffd76a; }
+  #status { display:inline-flex; align-items:center; gap:8px; margin-top:10px; padding:4px 12px; border:1px solid #2c3868; border-radius:99px; font-size:13px; color:#cdd6f4; }
+  #dot { width:8px; height:8px; border-radius:50%; background:#8a96c2; box-shadow:0 0 8px currentColor; }
+</style>
+</head>
+<body>
+<div class="side">
+  <h3>Draw a star, snowman, candle, sock, ball or snowflake</h3>
+  <canvas id="pad" width="300" height="300"></canvas>
+  <div id="status"><span id="dot"></span><span id="statusText">Ready to draw</span></div>
+  <p><button id="make">Make ornament</button><button id="clear">Clear</button></p>
+  <p id="result">Draw, press the button, then drag your ornament onto the tree.</p>
+  <p><button id="webcam">Start webcam pinch</button></p>
+  <video id="cam" autoplay playsinline muted></video>
+</div>
+<canvas id="scene" width="560" height="640"></canvas>
+
+<script src="model.js"></script>
+<script>
+const names = ["star", "snowman", "candle", "sock", "ball", "snowflake", "other"];
+const pad = document.getElementById("pad");
+const ctx = pad.getContext("2d");
+const result = document.getElementById("result");
+let strokes = [], drawing = false;
+
+function pen(c, width) {
+  c.strokeStyle = "#fff"; c.lineWidth = width;
+  c.lineCap = "round"; c.lineJoin = "round";
+}
+function line(c, a, b) {
+  c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+}
+pad.onpointerdown = e => {
+  drawing = true;
+  pad.setPointerCapture(e.pointerId);
+  const p = [e.offsetX, e.offsetY];
+  strokes.push([p]);
+  pen(ctx, 8); line(ctx, p, p);
+};
+pad.onpointermove = e => {
+  if (!drawing) return;
+  const s = strokes[strokes.length - 1];
+  const p = [e.offsetX, e.offsetY];
+  pen(ctx, 8); line(ctx, s[s.length - 1], p);
+  s.push(p);
+};
+pad.onpointerup = pad.onpointercancel = () => { drawing = false; };
+
+function setStatus(text, colour) {
+  document.getElementById("statusText").textContent = text;
+  const dot = document.getElementById("dot");
+  dot.style.background = colour; dot.style.color = colour;
+}
+function clearPad() { strokes = []; ctx.clearRect(0, 0, 300, 300); }
+document.getElementById("clear").onclick = () => { clearPad(); setStatus("Ready to draw", "#8a96c2"); };
+
+// Crop, resize and centre the drawing, so it looks like the training data.
+function toPixels() {
+  const pts = strokes.flat();
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const size = Math.max(maxX - minX, maxY - minY, 1);
+  const scale = 250 / size;
+  const move = p => [140 + (p[0] - (minX + maxX) / 2) * scale,
+                     140 + (p[1] - (minY + maxY) / 2) * scale];
+
+  const big = document.createElement("canvas");
+  big.width = big.height = 280;
+  const b = big.getContext("2d");
+  pen(b, 16);
+  for (const s of strokes) {
+    for (let i = 0; i < s.length; i++) line(b, move(s[Math.max(i - 1, 0)]), move(s[i]));
+  }
+
+  // shrink 280x280 to 28x28 by averaging each 10x10 block
+  const data = b.getImageData(0, 0, 280, 280).data;
+  const x = new Array(784).fill(0);
+  for (let r = 0; r < 280; r++)
+    for (let c = 0; c < 280; c++)
+      x[Math.floor(r / 10) * 28 + Math.floor(c / 10)] += data[(r * 280 + c) * 4 + 3] / 255 / 100;
+  return x;
+}
+
+// The same maths as in train2.py
+function predict(x) {
+  const h = MODEL.b1.map((b, j) => {
+    let sum = b;
+    for (let i = 0; i < 784; i++) sum += x[i] * MODEL.W1[i][j];
+    return Math.max(0, sum);
+  });
+  const s = MODEL.b2.map((b, k) => h.reduce((sum, v, j) => sum + v * MODEL.W2[j][k], b));
+  const top = Math.max(...s);
+  const e = s.map(v => Math.exp(v - top));
+  const total = e.reduce((a, v) => a + v, 0);
+  return e.map(v => v / total);
+}
+
+// ---------- ornaments ----------
+const scene = document.getElementById("scene");
+const g = scene.getContext("2d");
+const FULL = 8;                       // ornaments needed to light the tree
+let ornaments = [], held = null;
+
+document.getElementById("make").onclick = () => {
+  if (typeof MODEL === "undefined") { result.textContent = "model.js not found. Run export.py first."; return; }
+  if (!strokes.length) { result.textContent = "Draw something first."; return; }
+  const p = predict(toPixels());
+  const best = p.indexOf(Math.max(...p));
+  if (MODEL.b2.length !== names.length) { result.textContent = "Old model. Run train2.py, then export.py."; return; }
+  if (names[best] === "other" || p[best] < 0.8) {
+    result.textContent = "Not sure... you get coal. Try again!";
+    setStatus("Not recognised", "#e65a5a");
+  } else {
+    // only one ornament waits in the tray at a time
+    ornaments = ornaments.filter(o => o.hung);
+    ornaments.push({ type: names[best], colour: ornaments.length, x: 70, y: 580, home: [70, 580], hung: false });
+    result.textContent = "A " + names[best] + "! Drag it onto the tree.";
+    setStatus("Recognised: " + names[best] + " " + Math.round(p[best] * 100) + "%", "#6ee58a");
+  }
+  clearPad();
+};
+
+// Is the point inside the green part of the tree?
+function onTree(x, y) {
+  if (y < 90 || y > 520) return false;
+  return Math.abs(x - 280) < (y - 90) * 0.48;
+}
+
+// The webcam pinch will later call these same three functions.
+function grab(x, y) {
+  held = [...ornaments].reverse().find(o => Math.hypot(o.x - x, o.y - y) < 35) || null;
+  if (held) ornaments.push(...ornaments.splice(ornaments.indexOf(held), 1));
+}
+function move(x, y) { if (held) { held.x = x; held.y = y; } }
+function drop() {
+  if (!held) return;
+  if (onTree(held.x, held.y)) {
+    held.hung = true;
+    held.popped = performance.now();
+    held.home = [held.x, held.y];          // remember the new spot
+    const n = ornaments.filter(o => o.hung).length;
+    result.textContent = n >= FULL ? "Merry Christmas!" : n + " of " + FULL + " ornaments hung.";
+  } else {
+    [held.x, held.y] = held.home;
+  }
+  held = null;
+}
+const at = e => [e.offsetX * 560 / scene.clientWidth, e.offsetY * 640 / scene.clientHeight];
+scene.onpointerdown = e => { scene.setPointerCapture(e.pointerId); grab(...at(e)); };
+scene.onpointermove = e => move(...at(e));
+scene.onpointerup = scene.onpointercancel = drop;
+
+// ---------- webcam pinch ----------
+let pinched = false, cursor = null;
+
+// hand = 21 points found by MediaPipe, each with x and y from 0 to 1
+function onHand(hand) {
+  if (!hand) { if (pinched) drop(); pinched = false; cursor = null; return; }
+  const gap = (a, b) => Math.hypot((hand[a].x - hand[b].x) * 4, (hand[a].y - hand[b].y) * 3);
+  const ratio = gap(4, 8) / gap(0, 9);          // thumb-index gap compared with palm size
+  // mirror x, and use the middle of the picture so the edges are easy to reach
+  const x = ((1 - (hand[4].x + hand[8].x) / 2) - 0.15) / 0.7 * 560;
+  const y = ((hand[4].y + hand[8].y) / 2 - 0.15) / 0.7 * 640;
+  cursor = [x, y];
+  if (!pinched && ratio < 0.3) { pinched = true; grab(x, y); }      // just closed
+  else if (pinched && ratio > 0.5) { pinched = false; drop(); }     // just opened
+  else if (pinched) move(x, y);
+}
+
+document.getElementById("webcam").onclick = async e => {
+  const button = e.target;
+  button.disabled = true; button.textContent = "Loading...";
+  try {
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const { FilesetResolver, HandLandmarker } = await import(base + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(base + "/wasm");
+    const tracker = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" },
+      runningMode: "VIDEO", numHands: 1
+    });
+    const cam = document.getElementById("cam");
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    await cam.play();
+    cam.style.display = "inline";
+    button.textContent = "Webcam on";
+    setStatus("Webcam tracking", "#6ee58a");
+    let last = -1;
+    (function track() {
+      if (cam.currentTime !== last) {
+        last = cam.currentTime;
+        onHand(tracker.detectForVideo(cam, performance.now()).landmarks[0]);
+      }
+      requestAnimationFrame(track);
+    })();
+  } catch (err) {
+    console.error(err);
+    button.disabled = false; button.textContent = "Start webcam pinch";
+    result.textContent = "Webcam failed: " + err.message;
+  }
+};
+
+// ---------- scene ----------
+const flakes = Array.from({ length: 140 }, () => ({
+  x: Math.random() * 560, y: Math.random() * 640,
+  r: Math.random() * 2 + 0.5, v: Math.random() * 0.5 + 0.2
+}));
+const bulbs = Array.from({ length: 40 }, (_, i) => {
+  const y = 140 + (i / 40) * 370;
+  return { x: 280 + (Math.random() * 2 - 1) * (y - 100) * 0.42, y,
+           c: ["#ff5d5d", "#ffd76a", "#6ad1ff", "#8dff8a"][i % 4] };
+});
+
+function circle(x, y, r) { g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill(); }
+function shape(points) {
+  g.beginPath(); points.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]));
+  g.closePath(); g.fill();
+}
+
+function drawOrnament(o) {
+  const { x, y } = o;
+  g.save();
+  g.shadowBlur = 22;
+  if (o.type === "star") {
+    g.shadowColor = g.fillStyle = "#ffd76a";
+    shape(Array.from({ length: 10 }, (_, i) => {
+      const a = i * Math.PI / 5 - Math.PI / 2, r = i % 2 ? 10 : 24;
+      return [x + Math.cos(a) * r, y + Math.sin(a) * r];
+    }));
+  } else if (o.type === "snowman") {
+    g.shadowColor = "#bfe6ff"; g.fillStyle = "#fff";
+    circle(x, y + 9, 15); circle(x, y - 12, 10);
+    g.shadowBlur = 0; g.fillStyle = "#222";
+    circle(x - 3, y - 14, 1.8); circle(x + 3, y - 14, 1.8);
+    g.fillStyle = "#ff8c32"; shape([[x, y - 11], [x + 10, y - 9], [x, y - 8]]);
+  } else if (o.type === "sock" || o.type === "stocking") {
+    g.shadowColor = "#ff8a8a"; g.fillStyle = "#d9364c";
+    shape([[x - 11, y - 20], [x + 7, y - 20], [x + 7, y + 6], [x + 20, y + 12], [x + 17, y + 23], [x + 2, y + 23], [x - 11, y + 9]]);
+    g.shadowBlur = 0; g.fillStyle = "#fff";
+    g.fillRect(x - 14, y - 26, 24, 9);
+    circle(x + 16, y + 17, 5);
+  } else if (o.type === "ball" || o.type === "bauble") {
+    g.shadowColor = g.fillStyle = ["#e63950", "#3fa9f5", "#b46cff"][o.colour % 3];
+    circle(x, y + 3, 17);
+    g.shadowBlur = 0; g.fillStyle = "#ffd76a"; g.fillRect(x - 5, y - 20, 10, 7);
+    g.fillStyle = "rgba(255,255,255,0.7)"; circle(x - 6, y - 3, 4);
+  } else if (o.type === "snowflake") {
+    g.shadowColor = "#8fd8ff"; g.strokeStyle = "#eaf8ff"; g.lineWidth = 3; g.lineCap = "round";
+    for (let i = 0; i < 6; i++) {
+      const a = i * Math.PI / 3, dx = Math.cos(a), dy = Math.sin(a);
+      line(g, [x, y], [x + dx * 22, y + dy * 22]);
+      for (const side of [-1, 1])
+        line(g, [x + dx * 12, y + dy * 12], [x + dx * 12 + Math.cos(a + side) * 8, y + dy * 12 + Math.sin(a + side) * 8]);
+    }
+  } else if (o.type === "bell") {
+    g.shadowColor = g.fillStyle = "#f4c542";
+    g.beginPath(); g.moveTo(x - 19, y + 14);
+    g.bezierCurveTo(x - 9, y + 6, x - 14, y - 18, x, y - 18);
+    g.bezierCurveTo(x + 14, y - 18, x + 9, y + 6, x + 19, y + 14); g.fill();
+    circle(x, y + 19, 5); circle(x, y - 20, 4);
+    g.shadowBlur = 0; g.fillStyle = "#c8243c"; g.fillRect(x - 11, y + 5, 22, 4);
+  } else if (o.type === "candy cane") {
+    g.shadowColor = "#ffb3b3"; g.lineWidth = 9; g.lineCap = "round";
+    const cane = () => { g.beginPath(); g.moveTo(x + 8, y + 22); g.lineTo(x + 8, y - 10); g.arc(x - 2, y - 10, 10, 0, Math.PI, true); g.stroke(); };
+    g.strokeStyle = "#fff"; cane();
+    g.shadowBlur = 0; g.strokeStyle = "#d9243c"; g.lineCap = "butt"; g.setLineDash([6, 7]); cane();
+  } else if (o.type === "bow") {
+    g.shadowColor = g.fillStyle = "#e3304a";
+    shape([[x, y], [x - 22, y - 13], [x - 22, y + 12]]); shape([[x, y], [x + 22, y - 13], [x + 22, y + 12]]);
+    shape([[x - 4, y], [x - 14, y + 23], [x - 3, y + 19]]); shape([[x + 4, y], [x + 14, y + 23], [x + 3, y + 19]]);
+    g.shadowBlur = 0; g.fillStyle = "#ffd76a"; circle(x, y, 6);
+  } else if (o.type === "gingerbread") {
+    g.shadowColor = "#ffc27a"; g.strokeStyle = g.fillStyle = "#b86b2b"; g.lineWidth = 10; g.lineCap = "round";
+    circle(x, y - 14, 10);
+    line(g, [x, y - 4], [x, y + 8]); line(g, [x - 15, y - 1], [x + 15, y - 1]);
+    line(g, [x, y + 8], [x - 10, y + 21]); line(g, [x, y + 8], [x + 10, y + 21]);
+    g.shadowBlur = 0; g.fillStyle = "#fff";
+    circle(x - 4, y - 16, 1.8); circle(x + 4, y - 16, 1.8);
+    g.fillStyle = "#d9243c"; circle(x, y, 2.5); circle(x, y + 7, 2.5);
+  } else {
+    g.shadowColor = "#ffae42"; g.fillStyle = "#d9364c";
+    g.fillRect(x - 7, y - 4, 14, 30);
+    g.fillStyle = "#ffd76a";
+    g.beginPath(); g.ellipse(x, y - 14, 6, 10 + Math.random(), 0, 0, Math.PI * 2); g.fill();
+  }
+  g.restore();
+}
+
+// quick bounce just after an ornament is hung
+function drawWithPop(o, t) {
+  const age = (t - o.popped) / 450;
+  g.save();
+  if (age >= 0 && age < 1) {
+    const k = 1 + 0.45 * Math.sin(age * Math.PI * 3) * (1 - age);
+    g.translate(o.x, o.y); g.scale(k, k); g.translate(-o.x, -o.y);
+  }
+  drawOrnament(o);
+  g.restore();
+}
+
+// ---------- scenery, painted once and reused every frame ----------
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;   // same tree every time
+const scenery = document.createElement("canvas");
+scenery.width = 560; scenery.height = 640;
+const fairy = [];
+
+(function paintScenery() {
+  const c = scenery.getContext("2d");
+  const fill = (style, draw) => { c.fillStyle = style; c.beginPath(); draw(); c.fill(); };
+
+  const sky = c.createLinearGradient(0, 0, 0, 640);
+  sky.addColorStop(0, "#050819"); sky.addColorStop(1, "#1b2a57");
+  c.fillStyle = sky; c.fillRect(0, 0, 560, 640);
+
+  const glow = c.createRadialGradient(280, 330, 20, 280, 330, 300);
+  glow.addColorStop(0, "rgba(255,200,90,0.32)"); glow.addColorStop(1, "rgba(255,200,90,0)");
+  c.fillStyle = glow; c.fillRect(0, 0, 560, 640);
+
+  fill("#e8f0ff", () => c.ellipse(280, 640, 420, 100, 0, 0, Math.PI * 2));
+  fill("rgba(10,20,50,0.25)", () => c.ellipse(280, 562, 150, 16, 0, 0, Math.PI * 2));
+
+  const wood = c.createLinearGradient(258, 0, 302, 0);
+  wood.addColorStop(0, "#3d2414"); wood.addColorStop(0.45, "#8a5a32"); wood.addColorStop(1, "#4a2c18");
+  c.fillStyle = wood; c.fillRect(258, 495, 44, 68);
+  c.strokeStyle = "rgba(40,20,8,0.6)"; c.lineWidth = 1.5;
+  for (let i = 0; i < 7; i++) { const x = 263 + i * 6; c.beginPath(); c.moveTo(x, 505); c.lineTo(x + rand() * 4 - 2, 560); c.stroke(); }
+
+  // tiers from bottom to top: [top y, bottom y, half width]
+  const tiers = [[350, 528, 215], [280, 445, 180], [210, 362, 145], [145, 282, 112], [88, 200, 75]];
+  const greens = [["#0c3b29", "#145539"], ["#0e432e", "#19623f"], ["#104a32", "#1d6d46"], ["#125237", "#22784d"], ["#155a3c", "#288555"]];
+  tiers.forEach(([top, bottom, w], n) => {
+    const edge = [];                       // drooping, uneven branch tips
+    const tips = 6 + Math.round(w / 40);
+    for (let i = 0; i <= tips; i++) {
+      const u = i / tips * 2 - 1;
+      edge.push([280 + u * w + (rand() - 0.5) * 12, bottom - 16 * u * u + rand() * 10]);
+    }
+    const g2 = c.createLinearGradient(0, top, 0, bottom);
+    g2.addColorStop(0, greens[n][1]); g2.addColorStop(1, greens[n][0]);
+    fill(g2, () => {
+      c.moveTo(280, top);
+      c.quadraticCurveTo(280 - w * 0.35, top + (bottom - top) * 0.65, edge[0][0], edge[0][1]);
+      for (let i = 1; i < edge.length; i++)
+        c.quadraticCurveTo((edge[i - 1][0] + edge[i][0]) / 2, bottom - 32 - rand() * 8, edge[i][0], edge[i][1]);
+      c.quadraticCurveTo(280 + w * 0.35, top + (bottom - top) * 0.65, 280, top);
+    });
+
+    c.lineCap = "round";                   // pine needles
+    for (let i = 0; i < w * 2.2; i++) {
+      const v = 0.2 + rand() * 0.75, x = 280 + (rand() * 2 - 1) * w * v * 0.8, y = top + (bottom - top - 24) * v;
+      c.strokeStyle = rand() < 0.5 ? "rgba(70,160,105,0.35)" : "rgba(5,35,22,0.45)"; c.lineWidth = 1.2;
+      c.beginPath(); c.moveTo(x, y); c.lineTo(x + (x < 280 ? -7 : 7), y + 4 + rand() * 4); c.stroke();
+    }
+
+    edge.forEach((p, i) => {               // snow on some tips
+      if ((i + n) % 3 === 2) return;
+      c.strokeStyle = "rgba(240,247,255,0.85)"; c.lineWidth = 4;
+      c.beginPath(); c.moveTo(p[0] - 12, p[1] - 7); c.quadraticCurveTo(p[0], p[1] - 3, p[0] + 9, p[1] - 8); c.stroke();
+    });
+  });
+
+  // golden garland: the front half of a spiral
+  [[190, 55], [265, 98], [345, 135], [430, 175]].forEach(([y, w]) => {
+    const a = [280 - w, y - 8], b = [280, y + 48], d = [280 + w, y - 22];
+    const curve = () => { c.beginPath(); c.moveTo(...a); c.quadraticCurveTo(...b, ...d); };
+    c.strokeStyle = "rgba(255,200,80,0.8)"; c.lineWidth = 2.5; curve(); c.stroke();
+    for (let t = 0; t <= 1; t += 0.05) {
+      const q = i => (1 - t) * (1 - t) * a[i] + 2 * (1 - t) * t * b[i] + t * t * d[i];
+      fill("#ffe29a", () => c.arc(q(0), q(1), 2, 0, Math.PI * 2));
+    }
+  });
+
+  for (let i = 0; i < 55; i++) {           // fairy light positions
+    const y = 130 + rand() * 370;
+    fairy.push({ x: 280 + (rand() * 2 - 1) * (y - 90) * 0.4, y, phase: rand() * 6.3 });
+  }
+})();
+
+const stars = Array.from({ length: 45 }, () => ({ x: Math.random() * 560, y: Math.random() * 380, p: Math.random() * 6.3 }));
+
+function drawTopStar(t) {
+  g.save();
+  g.shadowColor = g.fillStyle = "#ffd76a";
+  g.shadowBlur = 24 + 8 * Math.sin(t / 500);
+  shape(Array.from({ length: 10 }, (_, i) => {
+    const a = i * Math.PI / 5 - Math.PI / 2, r = i % 2 ? 10 : 24;
+    return [280 + Math.cos(a) * r, 86 + Math.sin(a) * r];
+  }));
+  g.restore();
+}
+
+function frame(t) {
+  const lit = ornaments.filter(o => o.hung).length >= FULL;
+  g.drawImage(scenery, 0, 0);
+  g.fillStyle = "#fff6d5";
+  stars.forEach(st => { g.globalAlpha = 0.35 + 0.35 * Math.sin(t / 900 + st.p); circle(st.x, st.y, 1.4); });
+  fairy.forEach(f => {                  // warm white, always twinkling
+    const k = 0.65 + 0.35 * Math.sin(t / 350 + f.phase);
+    g.globalAlpha = k * 0.25; g.fillStyle = "#ffd98a"; circle(f.x, f.y, 6);
+    g.globalAlpha = k; g.fillStyle = "#fff4cf"; circle(f.x, f.y, 2);
+  });
+  g.globalAlpha = 1;
+  drawTopStar(t);
+
+  if (lit) bulbs.forEach((b, i) => {
+    g.save();
+    g.globalAlpha = 0.6 + 0.4 * Math.sin(t / 400 + i);
+    g.shadowBlur = 16; g.shadowColor = g.fillStyle = b.c;
+    circle(b.x, b.y, 4);
+    g.restore();
+  });
+
+  ornaments.forEach(o => drawWithPop(o, t));
+
+  if (cursor) {                       // ring showing where your pinch is
+    g.strokeStyle = pinched ? "#ffd76a" : "#fff"; g.lineWidth = 3;
+    g.beginPath(); g.arc(cursor[0], cursor[1], pinched ? 10 : 18, 0, Math.PI * 2); g.stroke();
+  }
+
+  g.fillStyle = "rgba(255,255,255,0.8)";
+  flakes.forEach(f => {
+    circle(f.x, f.y, f.r);
+    f.y += f.v * (lit ? 2 : 1);
+    f.x += Math.sin((t / 1000) + f.r * 10) * 0.2;
+    if (f.y > 640) { f.y = 0; f.x = Math.random() * 560; }
+  });
+
+  if (lit) {
+    g.fillStyle = "#ffd76a"; g.textAlign = "center"; g.font = "bold 40px Georgia";
+    g.fillText("Merry Christmas!", 280, 46);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
