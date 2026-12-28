@@ -13,18 +13,47 @@
   #make { background:#ffd76a; }
   #status { display:inline-flex; align-items:center; gap:8px; margin-top:10px; padding:4px 12px; border:1px solid #2c3868; border-radius:99px; font-size:13px; color:#cdd6f4; }
   #dot { width:8px; height:8px; border-radius:50%; background:#8a96c2; box-shadow:0 0 8px currentColor; }
+  /* layout: camera, draw, tree */
+  body { display:grid; grid-template-columns:auto auto auto; grid-template-areas:"cam draw tree"; justify-content:center; align-content:center; align-items:center; gap:20px; }
+  .card { background:rgba(255,255,255,.04); border:1px solid #2c3868; border-radius:16px; padding:12px 16px; text-align:center; width:304px; box-sizing:content-box; }
+  .card h3 { margin:4px 0 8px; }
+  .card h3 b { display:inline-block; width:26px; height:26px; line-height:26px; border-radius:50%; background:#ffd76a; color:#0b1026; font-size:15px; margin-right:6px; }
+  .card p { margin:8px 0; }
+  .hint { font-size:13px; color:#aab4dc; }
+  #camCard { grid-area:cam; width:260px; }
+  #drawCard { grid-area:draw; }
+  #camBox { height:195px; border-radius:10px; background:#0f1530; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  #cam { width:100%; height:100%; object-fit:cover; }
+  #camOff { font-size:13px; color:#aab4dc; padding:0 16px; }
+  #cam[style*="inline"] + #camOff { display:none; }
+  #scene { grid-area:tree; height:min(640px, 96vh, calc((100vw - 700px) * 1.142)); }
+  /* narrower windows: camera sits above the drawing pad */
+  @media (max-width:1180px) {
+    body { grid-template-columns:auto auto; grid-template-areas:"cam tree" "draw tree"; height:auto; min-height:100vh; overflow:auto; }
+    #camCard { width:304px; }
+    #scene { height:min(640px, 96vh, calc((100vw - 390px) * 1.142)); position:sticky; top:2vh; }
+  }
 </style>
 </head>
 <body>
-<div class="side">
-  <h3>Draw a star, snowman, candle, sock, ball or snowflake</h3>
+<section class="card" id="camCard">
+  <h3><b>1</b> Camera</h3>
+  <div id="camBox">
+    <video id="cam" autoplay playsinline muted></video>
+    <p id="camOff">Camera is off.<br>Turn it on to pinch and move ornaments.</p>
+  </div>
+  <p><button id="webcam">Start webcam pinch</button></p>
+  <p class="hint">Pinch to pick up, open to let go. The mouse works too.</p>
+</section>
+<section class="card" id="drawCard">
+  <h3><b>2</b> Draw</h3>
+  <p class="hint">Star, snowman, candle, sock, ball or snowflake.<br>Or write a name and hang it as a tag.</p>
   <canvas id="pad" width="300" height="300"></canvas>
   <div id="status"><span id="dot"></span><span id="statusText">Ready to draw</span></div>
   <p><button id="make">Make ornament</button><button id="clear">Clear</button></p>
+  <p><button id="tag">Hang as tag</button></p>
   <p id="result">Draw, press the button, then drag your ornament onto the tree.</p>
-  <p><button id="webcam">Start webcam pinch</button></p>
-  <video id="cam" autoplay playsinline muted></video>
-</div>
+</section>
 <canvas id="scene" width="560" height="640"></canvas>
 
 <script src="model.js"></script>
@@ -133,6 +162,34 @@ document.getElementById("make").onclick = () => {
   clearPad();
 };
 
+// Your own handwriting on a little gift tag. No recognition involved.
+function makeTag() {
+  const pts = strokes.flat();
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
+  const art = document.createElement("canvas");
+  art.width = 180; art.height = 112;               // drawn at 2x so it stays sharp
+  const c = art.getContext("2d");
+  const k = Math.min(156 / Math.max(w, 1), 88 / Math.max(h, 1));
+  const place = p => [90 + (p[0] - minX - w / 2) * k, 56 + (p[1] - minY - h / 2) * k];
+  c.fillStyle = "#fff6df"; c.fillRect(0, 0, 180, 112);
+  c.strokeStyle = "#d9243c"; c.lineWidth = 4; c.strokeRect(2, 2, 176, 108);
+  c.strokeStyle = "#7a1020"; c.lineWidth = 6; c.lineCap = "round"; c.lineJoin = "round";
+  for (const st of strokes)
+    for (let i = 0; i < st.length; i++) line(c, place(st[Math.max(i - 1, 0)]), place(st[i]));
+  return art;
+}
+
+document.getElementById("tag").onclick = () => {
+  if (!strokes.length) { result.textContent = "Write something first."; return; }
+  ornaments = ornaments.filter(o => o.hung);
+  ornaments.push({ type: "tag", art: makeTag(), x: 70, y: 580, home: [70, 580], hung: false });
+  clearPad();
+  result.textContent = "Your tag is ready. Drag it onto the tree.";
+  setStatus("Tag made", "#ffd76a");
+};
+
 // Is the point inside the green part of the tree?
 function onTree(x, y) {
   if (y < 90 || y > 520) return false;
@@ -233,7 +290,11 @@ function drawOrnament(o) {
   const { x, y } = o;
   g.save();
   g.shadowBlur = 22;
-  if (o.type === "star") {
+  if (o.type === "tag") {
+    g.shadowColor = g.strokeStyle = "#ffd76a"; g.lineWidth = 2;
+    line(g, [x, y - 28], [x, y - 38]);
+    g.drawImage(o.art, x - 45, y - 28, 90, 56);
+  } else if (o.type === "star") {
     g.shadowColor = g.fillStyle = "#ffd76a";
     shape(Array.from({ length: 10 }, (_, i) => {
       const a = i * Math.PI / 5 - Math.PI / 2, r = i % 2 ? 10 : 24;
